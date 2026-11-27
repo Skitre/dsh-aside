@@ -1,0 +1,199 @@
+/**
+ * DOM selection extraction and viewport-safe floating geometry helpers.
+ */
+
+export interface AnchorRect {
+  readonly top: number
+  readonly left: number
+  readonly bottom: number
+  readonly right: number
+  readonly width: number
+  readonly height: number
+}
+
+export interface ChatSelection {
+  readonly text: string
+  readonly context?: string
+  readonly rect: AnchorRect
+}
+
+export interface Point2D {
+  readonly x: number
+  readonly y: number
+}
+
+const MIN_SELECTION_LENGTH = 2
+const MAX_SELECTION_TEXT = 4_000
+const MAX_SURROUNDING_CONTEXT = 1_800
+
+function elementFromNode(node: Node | null): Element | null {
+  if (node === null) return null
+  if (node.nodeType === Node.ELEMENT_NODE) return node as Element
+  return node.parentElement
+}
+
+function isExcludedElement(el: Element | null): boolean {
+  if (el === null) return true
+  if (el.closest('[data-dsh-btw-root]')) return true
+  if (el.closest('[data-composer-card]')) return true
+  if (el.closest('[data-composer-input]')) return true
+  if (el.closest('textarea, input, select, [contenteditable="true"], [role="dialog"]')) return true
+  return false
+}
+
+function findTranscriptAncestor(el: Element | null): Element | null {
+  if (el === null) return null
+  return (
+    el.closest('[data-chat-flow]') ??
+    el.closest('[data-conversation-scroll]') ??
+    el.closest('[data-chat-turn]')
+  )
+}
+
+function extractSurroundingContext(anchorEl: Element, selectedText: string): string | undefined {
+  const container =
+    anchorEl.closest('[data-chat-flow]') ??
+    anchorEl.closest('[data-chat-turn]') ??
+    anchorEl.closest('pre, blockquote, p, li, article')
+  if (!container) return undefined
+  const full = (container.textContent ?? '').replace(/\s+/g, ' ').trim()
+  if (full.length === 0 || full === selectedText) return undefined
+  if (full.length <= MAX_SURROUNDING_CONTEXT) return full
+
+  const idx = full.indexOf(selectedText.slice(0, 64))
+  if (idx === -1) {
+    return full.slice(0, MAX_SURROUNDING_CONTEXT)
+  }
+  const half = Math.floor((MAX_SURROUNDING_CONTEXT - selectedText.length) / 2)
+  const start = Math.max(0, idx - Math.max(200, half))
+  const end = Math.min(full.length, start + MAX_SURROUNDING_CONTEXT)
+  const slice = full.slice(start, end)
+  return `${start > 0 ? '…' : ''}${slice}${end < full.length ? '…' : ''}`
+}
+
+/**
+ * Inspect the browser's current text selection and return a structured `ChatSelection`
+ * if and only if the user highlighted readable text inside the conversation transcript.
+ */
+export function extractChatSelection(
+  win: Window = window,
+): ChatSelection | null {
+  const sel = win.getSelection()
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null
+
+  const text = sel.toString().trim()
+  if (text.length < MIN_SELECTION_LENGTH) return null
+
+  const anchorEl = elementFromNode(sel.anchorNode)
+  const focusEl = elementFromNode(sel.focusNode)
+  if (isExcludedElement(anchorEl) || isExcludedElement(focusEl)) return null
+
+  // Require at least one endpoint inside the chat transcript container.
+  const transcriptEl = findTranscriptAncestor(anchorEl) ?? findTranscriptAncestor(focusEl)
+  if (!transcriptEl) return null
+
+  const range = sel.getRangeAt(0)
+  let rawRect = range.getBoundingClientRect()
+  if (rawRect.width === 0 && rawRect.height === 0) {
+    const first = range.getClientRects()[0]
+    if (!first) return null
+    rawRect = first
+  }
+  if (rawRect.width === 0 && rawRect.height === 0) return null
+
+  const clippedText = text.slice(0, MAX_SELECTION_TEXT)
+  const context = anchorEl ? extractSurroundingContext(anchorEl, clippedText) : undefined
+
+  return {
+    text: clippedText,
+    ...(context !== undefined ? { context } : {}),
+    rect: {
+      top: rawRect.top,
+      left: rawRect.left,
+      bottom: rawRect.bottom,
+      right: rawRect.right,
+      width: rawRect.width,
+      height: rawRect.height,
+    },
+  }
+}
+
+/**
+ * Position the selection capsule right above (or below if near viewport top) the highlighted text.
+ */
+export function computeCapsulePosition(
+  anchor: AnchorRect,
+  capsule: { readonly width: number; readonly height: number },
+  viewport: { readonly width: number; readonly height: number },
+): Point2D {
+  const margin = 10
+  const gap = 8
+
+  const centerX = anchor.left + anchor.width / 2
+  const x = Math.max(
+    margin,
+    Math.min(viewport.width - capsule.width - margin, centerX - capsule.width / 2),
+  )
+
+  const aboveY = anchor.top - capsule.height - gap
+  const belowY = anchor.bottom + gap
+  const y =
+    aboveY >= margin
+      ? aboveY
+      : Math.min(viewport.height - capsule.height - margin, Math.max(margin, belowY))
+
+  return { x: Math.round(x), y: Math.round(y) }
+}
+
+/**
+ * Compute initial viewport-clamped coordinates for the floating BTW card.
+ * When anchored to highlighted text, places the card directly below or above the excerpt;
+ * when invoked via `/btw` or header button, anchors neatly near the bottom-right.
+ */
+export function computeFloatingCardPosition(
+  anchor: AnchorRect | null,
+  card: { readonly width: number; readonly height: number },
+  viewport: { readonly width: number; readonly height: number },
+): Point2D {
+  const margin = 16
+  const gap = 12
+
+  if (anchor === null) {
+    const x = Math.max(margin, viewport.width - card.width - 24)
+    const y = Math.max(margin, viewport.height - card.height - 96)
+    return { x: Math.round(x), y: Math.round(y) }
+  }
+
+  const desiredX = anchor.left + anchor.width / 2 - card.width / 2
+  const x = Math.max(margin, Math.min(viewport.width - card.width - margin, desiredX))
+
+  const spaceBelow = viewport.height - anchor.bottom - margin
+  const spaceAbove = anchor.top - margin
+
+  let y: number
+  if (spaceBelow >= Math.min(card.height, 300) || spaceBelow >= spaceAbove) {
+    y = Math.min(viewport.height - card.height - margin, anchor.bottom + gap)
+  } else {
+    y = Math.max(margin, anchor.top - card.height - gap)
+  }
+
+  return { x: Math.round(x), y: Math.round(Math.max(margin, y)) }
+}
+
+/**
+ * Clamp a dragged floating card position so its header stays reachable inside the viewport.
+ */
+export function clampCardPosition(
+  point: Point2D,
+  card: { readonly width: number; readonly height: number },
+  viewport: { readonly width: number; readonly height: number },
+): Point2D {
+  const minX = -Math.max(0, card.width - 120)
+  const maxX = Math.max(12, viewport.width - 120)
+  const minY = 10
+  const maxY = Math.max(10, viewport.height - 64)
+  return {
+    x: Math.round(Math.max(minX, Math.min(maxX, point.x))),
+    y: Math.round(Math.max(minY, Math.min(maxY, point.y))),
+  }
+}

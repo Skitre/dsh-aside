@@ -1,0 +1,4 @@
+# dsh bundle patch: mounts dsh-aside into a profile's Cordis tree.
+- insert:
+    - id: dsh-aside
+      name: dsh-aside
